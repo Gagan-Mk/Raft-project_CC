@@ -17,7 +17,7 @@ func (h *Handler) CreateFilament(c *gin.Context) {
 	}
 
 	// Validate filament type
-	if !models.IsValidFilamentType(filament.Type) {
+	if !models.ValidateFilamentType(filament.Type) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid filament type"})
 		return
 	}

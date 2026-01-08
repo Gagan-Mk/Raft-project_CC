@@ -1,10 +1,13 @@
 package raft
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -23,74 +26,79 @@ func NewTransport(node *Node) *Transport {
 }
 
 // ForwardToLeader forwards a request to the Raft leader
-func (t *Transport) ForwardToLeader(method, path string, body []byte) ([]byte, error) {
-	// If this node is the leader, no need to forward
-	if t.node.Leader() {
-		return nil, nil
-	}
-
-	// Get the leader's address
+func (t *Transport) ForwardToLeader(req *http.Request) (*http.Response, error) {
 	leaderAddr := t.node.LeaderAddress()
 	if leaderAddr == "" {
 		return nil, fmt.Errorf("no leader available")
 	}
 
-	// Extract HTTP address from raft address (this assumes a convention where Raft port and HTTP port have a fixed relationship)
-	httpPort := 8000
-	raftPort := 7000
-	leaderPort := 0
-	_, err := fmt.Sscanf(leaderAddr[len(leaderAddr)-4:], "%d", &leaderPort)
+	// Parse the leader address
+	host, port, err := net.SplitHostPort(leaderAddr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse leader port: %v", err)
+		return nil, fmt.Errorf("invalid leader address: %v", err)
 	}
 
-	// Calculate HTTP port from Raft port
-	leaderHTTPPort := httpPort + (leaderPort - raftPort)
-	leaderHTTPAddr := fmt.Sprintf("http://localhost:%d", leaderHTTPPort)
+	// Construct the URL using the leader's address
+	url := fmt.Sprintf("http://%s:%s%s", host, port, req.URL.Path)
 
-	// Create the request
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	var lastErr error
+	maxRetries := 3
+	retryDelay := 100 * time.Millisecond
 
-	req, err := http.NewRequestWithContext(ctx, method, leaderHTTPAddr+path, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	// Set the body if provided
-	if body != nil {
-		req.Body = http.NoBody
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	// Send the request
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	// Check the response
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("received non-success response: %d", resp.StatusCode)
-	}
-
-	// Read the response
-	var respBody []byte
-	if resp.ContentLength > 0 {
-		respBody = make([]byte, resp.ContentLength)
-		_, err = resp.Body.Read(respBody)
+	for i := 0; i < maxRetries; i++ {
+		// Create new request
+		newReq, err := http.NewRequest(req.Method, url, req.Body)
 		if err != nil {
-			return nil, err
+			lastErr = fmt.Errorf("failed to create request: %v", err)
+			time.Sleep(retryDelay)
+			continue
 		}
+
+		// Copy headers
+		for k, v := range req.Header {
+			newReq.Header[k] = v
+		}
+
+		// Send request
+		client := &http.Client{
+			Timeout: 5 * time.Second,
+		}
+		resp, err := client.Do(newReq)
+		if err != nil {
+			lastErr = err
+			time.Sleep(retryDelay)
+			continue
+		}
+
+		return resp, nil
 	}
 
-	return respBody, nil
+	return nil, fmt.Errorf("failed to forward request after %d retries: %v", maxRetries, lastErr)
 }
 
 // JoinCluster joins a node to the Raft cluster
 func (t *Transport) JoinCluster(nodeID, nodeAddr string) error {
+	// Get current leader
+	leaderAddr := t.node.LeaderAddress()
+	if leaderAddr == "" {
+		return fmt.Errorf("no leader available")
+	}
+
+	// Parse leader address
+	leaderParts := strings.Split(leaderAddr, ":")
+	if len(leaderParts) != 2 {
+		return fmt.Errorf("invalid leader address format: %s", leaderAddr)
+	}
+
+	// Get leader's HTTP port
+	leaderPort, err := strconv.Atoi(leaderParts[1])
+	if err != nil {
+		return fmt.Errorf("invalid leader port: %v", err)
+	}
+
+	// Calculate HTTP port (leaderPort + 1000)
+	httpPort := leaderPort + 1000
+
 	// Prepare the request body
 	body, err := json.Marshal(map[string]string{
 		"node_id":   nodeID,
@@ -100,9 +108,28 @@ func (t *Transport) JoinCluster(nodeID, nodeAddr string) error {
 		return err
 	}
 
-	// Forward to leader
-	_, err = t.ForwardToLeader("POST", "/join", body)
-	return err
+	// Create request
+	req, err := http.NewRequest("POST", fmt.Sprintf("http://localhost:%d/join", httpPort), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("failed to create request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	// Send request directly to leader
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("join request failed with status %d", resp.StatusCode)
+	}
+
+	return nil
 }
 
 // LeaveCluster removes a node from the Raft cluster
@@ -115,9 +142,25 @@ func (t *Transport) LeaveCluster(nodeID string) error {
 		return err
 	}
 
+	// Create request
+	req, err := http.NewRequest("POST", "/leave", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("failed to create request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
 	// Forward to leader
-	_, err = t.ForwardToLeader("POST", "/leave", body)
-	return err
+	resp, err := t.ForwardToLeader(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("leave request failed with status %d", resp.StatusCode)
+	}
+
+	return nil
 }
 
 // RaftHandler returns an HTTP handler for Raft-related operations

@@ -24,6 +24,12 @@ func (h *Handler) CreatePrintJob(c *gin.Context) {
 	// Force status to be "Queued"
 	printJob.Status = "Queued"
 
+	// Validate status
+	if !models.ValidateStatus(printJob.Status) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status"})
+		return
+	}
+
 	// Create the command
 	cmd := &models.Command{
 		Type:     models.AddPrintJob,
@@ -45,7 +51,7 @@ func (h *Handler) GetPrintJobs(c *gin.Context) {
 	status := c.Query("status")
 
 	var printJobs []*models.PrintJob
-	if status != "" && models.IsValidPrintJobStatus(status) {
+	if status != "" && models.ValidateStatus(status) {
 		printJobs = h.Node.GetFSM().GetPrintJobsByStatus(status)
 	} else {
 		printJobs = h.Node.GetFSM().GetPrintJobs()
@@ -59,8 +65,8 @@ func (h *Handler) UpdatePrintJobStatus(c *gin.Context) {
 	jobID := c.Param("id")
 	newStatus := c.Query("status")
 
-	// Validate status
-	if !models.IsValidPrintJobStatus(newStatus) {
+	// Validate new status
+	if !models.ValidateStatus(newStatus) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status"})
 		return
 	}

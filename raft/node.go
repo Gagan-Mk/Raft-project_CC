@@ -38,6 +38,10 @@ func NewNode(config *Config) (*Node, error) {
 	raftConfig.LocalID = raft.ServerID(config.NodeID)
 	raftConfig.SnapshotInterval = 20 * time.Second
 	raftConfig.SnapshotThreshold = 1024
+	raftConfig.HeartbeatTimeout = 1000 * time.Millisecond
+	raftConfig.ElectionTimeout = 5000 * time.Millisecond
+	raftConfig.LeaderLeaseTimeout = 800 * time.Millisecond
+	raftConfig.CommitTimeout = 50 * time.Millisecond
 
 	// Create the BoltDB store for logs
 	logStorePath := filepath.Join(config.RaftDir, "raft-log.db")
@@ -98,17 +102,29 @@ func NewNode(config *Config) (*Node, error) {
 		// Add other peers
 		for _, peer := range config.Peers {
 			if peer != config.RaftAddr {
+				// Extract node ID from peer address
+				peerID := fmt.Sprintf("node-%s", peer)
 				configuration.Servers = append(configuration.Servers, raft.Server{
-					ID:      raft.ServerID(fmt.Sprintf("node-%s", peer)),
+					ID:      raft.ServerID(peerID),
 					Address: raft.ServerAddress(peer),
 				})
 			}
 		}
 
-		// Bootstrap the cluster
-		f := r.BootstrapCluster(configuration)
-		if err := f.Error(); err != nil && err != raft.ErrCantBootstrap {
-			return nil, fmt.Errorf("failed to bootstrap cluster: %v", err)
+		// Bootstrap the cluster with retries
+		maxRetries := 3
+		var lastErr error
+		for i := 0; i < maxRetries; i++ {
+			f := r.BootstrapCluster(configuration)
+			err := f.Error()
+			if err == nil || err == raft.ErrCantBootstrap {
+				break
+			}
+			lastErr = err
+			time.Sleep(100 * time.Millisecond)
+		}
+		if lastErr != nil && lastErr != raft.ErrCantBootstrap {
+			return nil, fmt.Errorf("failed to bootstrap cluster after %d retries: %v", maxRetries, lastErr)
 		}
 	}
 

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"fmt"
 	"github.com/devadigapratham/raft3d/api/handlers"
 	"github.com/devadigapratham/raft3d/raft"
 	"github.com/gin-gonic/gin"
@@ -35,17 +36,21 @@ func SetupRouter(node *raft.Node) *gin.Engine {
 	}
 
 	// Add a raft status endpoint
-	router.GET("/status", func(c *gin.Context) {
-		isLeader := node.Leader()
-		leaderAddr := node.LeaderAddress()
-		state := node.State().String()
-
+	router.GET("/api/v1/status", func(c *gin.Context) {
 		c.JSON(200, gin.H{
-			"node_id":     node.GetFSM(),
-			"is_leader":   isLeader,
-			"leader_addr": leaderAddr,
-			"state":       state,
+			"is_leader":   node.Leader(),
+			"leader_addr": node.LeaderAddress(),
+			"state":       node.State().String(),
 		})
+	})
+
+	// Add a debug endpoint to list all routes
+	router.GET("/debug/routes", func(c *gin.Context) {
+		routes := make([]string, 0)
+		for _, route := range router.Routes() {
+			routes = append(routes, fmt.Sprintf("%s %s", route.Method, route.Path))
+		}
+		c.JSON(200, routes)
 	})
 
 	return router
